@@ -4,7 +4,7 @@ import sys
 import textwrap
 import threading
 
-from lark_channel.core.cache import ExpiringCache
+from lark_channel.channel.config import SecurityConfig
 from lark_channel.ws import client as ws_client
 
 
@@ -85,23 +85,40 @@ def test_clients_started_in_parallel_own_distinct_loops(monkeypatch):
     assert all(client._loop.is_closed() for client in clients)
 
 
-def test_expiring_cache_binds_only_when_owner_loop_is_known():
-    cache = ExpiringCache(clear_interval=0.01)
+def test_start_binds_sync_primitives_to_transport_loop(monkeypatch):
+    client = ws_client.Client(
+        "cli_test", "secret", auto_reconnect=False,
+        security=SecurityConfig(max_concurrent_ws_handlers=1),
+    )
+    completed = []
+    errors = []
 
-    assert cache._loop is None
-    assert cache._cron is None
+    async def connect():
+        async def contend(primitive):
+            async with primitive:
+                await asyncio.sleep(0.01)
+                completed.append(primitive)
 
-    owner_loop = asyncio.new_event_loop()
-    cache.bind_loop(owner_loop)
+        for primitive in (client._lock, client._reconnect_lock, client._handler_semaphore):
+            await asyncio.gather(contend(primitive), contend(primitive))
 
-    assert cache._loop is owner_loop
-    assert cache._cron is not None
-    assert not cache._cron.cancelled()
+    async def no_op():
+        pass
 
-    cache.set("expired", "value", -1)
-    owner_loop.run_until_complete(asyncio.sleep(0.02))
-    assert "expired" not in cache._cache
+    client._connect = connect
+    client._ping_loop = no_op
+    monkeypatch.setattr(ws_client, "_select", no_op)
 
-    cache.close()
-    owner_loop.run_until_complete(asyncio.sleep(0))
-    owner_loop.close()
+    def start():
+        try:
+            client.start()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=start)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert len(completed) == 6
+    assert client._loop.is_closed()

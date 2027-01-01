@@ -199,13 +199,15 @@ class Client(object):
         self._reconnect_interval: int = 120
         self._ping_interval: int = 120
         self._cache: ExpiringCache = ExpiringCache(clear_interval=30)
-        self._lock = asyncio.Lock()
-        self._reconnect_lock = asyncio.Lock()
-        self._handler_semaphore = (
-            asyncio.Semaphore(self._security.max_concurrent_ws_handlers)
-            if self._security.max_concurrent_ws_handlers is not None
-            else None
-        )
+        # On 3.8/3.9 `asyncio.Lock()` and `asyncio.Semaphore()` bind to a loop
+        # at construction, so building a client from a thread that has none
+        # raises. This used to be papered over from an unlikely place: the
+        # cache's constructor installed a loop as a side effect of looking one
+        # up for its own background task. Removing that task removed the prop,
+        # so the requirement is stated here, where the primitives that need it
+        # actually live. On 3.10+ they bind on first use and this is a no-op.
+        self._ensure_thread_event_loop()
+        self._reset_sync_primitives()
         # Observer hooks for higher-level wrappers (e.g. FeishuChannel) to
         # react to reconnect lifecycle. ``on_reconnecting`` fires when the
         # client decides a connection was lost and starts retrying;
@@ -215,6 +217,23 @@ class Client(object):
         self.on_reconnected: Callable[[], None] = lambda: None
         logger.setLevel(log_level.value)
 
+    def _reset_sync_primitives(self) -> None:
+        self._lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
+        self._handler_semaphore = (
+            asyncio.Semaphore(self._security.max_concurrent_ws_handlers)
+            if self._security.max_concurrent_ws_handlers is not None
+            else None
+        )
+
+    @staticmethod
+    def _ensure_thread_event_loop() -> None:
+        """Make sure the calling thread has an event loop to bind to."""
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
     def start(self) -> None:
         # ``start`` is a blocking API and is commonly run in an executor
         # thread.  A private loop keeps this client independent from whichever
@@ -222,6 +241,8 @@ class Client(object):
         self._set_loop(asyncio.new_event_loop())
         asyncio.set_event_loop(self._loop)
         try:
+            # Python 3.8/3.9 bind these primitives at construction time.
+            self._reset_sync_primitives()
             try:
                 self._loop.run_until_complete(self._connect())
             except ClientException as e:
@@ -381,7 +402,6 @@ class Client(object):
 
     def _set_loop(self, loop_) -> None:
         self._loop = loop_
-        self._cache.bind_loop(loop_)
         self._reconnect_task = None
 
     def _create_task(self, coro):
@@ -391,7 +411,6 @@ class Client(object):
         loop_ = self._loop
         if loop_ is None or loop_.is_closed() or loop_.is_running():
             return
-        self._cache.close()
         pending = asyncio.all_tasks(loop_)
         for task in pending:
             task.cancel()
